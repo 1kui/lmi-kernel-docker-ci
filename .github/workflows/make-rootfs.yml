@@ -1,0 +1,43 @@
+name: make-rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "base image"
+        default: "debian:trixie"
+        required: true
+      platform:
+        description: "platform"
+        default: "linux/arm64"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Export rootfs
+        run: |
+          set -euo pipefail
+          IMG="${{ inputs.image }}"
+          PLAT="${{ inputs.platform }}"
+          docker pull --platform "$PLAT" "$IMG"
+          CID=$(docker create --platform "$PLAT" "$IMG")
+          echo "container=$CID"
+          docker export "$CID" | xz -T0 -6 > rootfs.tar.xz
+          docker rm "$CID" >/dev/null
+          ls -lh rootfs.tar.xz
+          sha256sum rootfs.tar.xz | tee rootfs.tar.xz.sha256
+          tar -tJf rootfs.tar.xz | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs
+          path: |
+            rootfs.tar.xz
+            rootfs.tar.xz.sha256
+          retention-days: 7
+          compression-level: 0

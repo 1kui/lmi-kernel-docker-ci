@@ -70,9 +70,11 @@ jobs:
           SHA=$(git rev-parse HEAD)
           echo "HEAD=$SHA" | tee "$GITHUB_STEP_SUMMARY"
           echo "$SHA" > /tmp/kernel_sha.txt
-          # 删除 .git：使 scripts/setlocalversion 不追加 -g<sha> / -dirty，
-          # 保证 UTS_RELEASE 与设备现有内核完全一致，vendor 模块 vermagic 不受影响
-          rm -rf .git
+          # 保留 .git：scripts/setlocalversion 需要 -g<sha12> 后缀，
+          # 以保证 UTS_RELEASE 与设备现存内核完全一致（vendor 模块 vermagic 不变）。
+          # 源码树必须保持 clean（所有产物写入 out/），否则会多出 -dirty。
+          git status --porcelain | tee /tmp/git_status.txt
+          test -z "$(cat /tmp/git_status.txt)" 
 
       - name: Configure (base defconfig + device fragments + docker fragment)
         working-directory: kernel
@@ -86,7 +88,18 @@ jobs:
             "$GITHUB_WORKSPACE/config/lmi-docker.config"
           make O=out olddefconfig
           echo "=== UTS_RELEASE ==="
-          make O=out -s kernelrelease
+          KR="$(make O=out -s kernelrelease)"
+          HEAD12="$(cut -c1-12 /tmp/kernel_sha.txt)"
+          echo "kernelrelease = $KR"
+          echo "expect suffix = -g$HEAD12"
+          case "$KR" in
+            *"-g$HEAD12") echo "VERMAGIC-CHECK: OK (release 与设备现存内核同构)" ;;
+            *) echo "::error::kernelrelease=$KR 与设备不一致，vendor 模块将无法加载"; exit 1 ;;
+          esac
+          case "$KR" in
+            4.19.325-cip131-st15-perf-*) echo "BASE-VERSION: OK" ;;
+            *) echo "::warning::基础版本串异常: $KR" ;;
+          esac
 
       - name: Verify required options are enabled
         working-directory: kernel

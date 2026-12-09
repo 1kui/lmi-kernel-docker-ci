@@ -1,0 +1,41 @@
+name: mirror-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "source image"
+        default: "1panel/php:8.5.13-fpm"
+        required: true
+      platform:
+        description: "platform"
+        default: "linux/arm64"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  save:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Pull and save
+        run: |
+          set -euo pipefail
+          IMG="${{ inputs.image }}"
+          PLAT="${{ inputs.platform }}"
+          echo "pulling $IMG ($PLAT)"
+          docker pull --platform "$PLAT" "$IMG"
+          docker image inspect "$IMG" --format '{{.Id}} {{.Size}}'
+          docker save "$IMG" | gzip -1 > image.tar.gz
+          ls -lh image.tar.gz
+          sha256sum image.tar.gz | tee image.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-tar
+          path: |
+            image.tar.gz
+            image.tar.gz.sha256
+          retention-days: 7
+          compression-level: 0

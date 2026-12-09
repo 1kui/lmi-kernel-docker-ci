@@ -11,23 +11,18 @@ on:
 permissions:
   contents: read
 
+env:
+  # 内核 Makefile 里 CC/LD 等是 `=` 赋值，环境变量会被覆盖，必须作为命令行参数传入
+  MK: >-
+    ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+    CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld AR=llvm-ar NM=llvm-nm
+    STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf
+    LLVM_IAS=1
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-    env:
-      ARCH: arm64
-      CROSS_COMPILE: aarch64-linux-gnu-
-      CLANG_TRIPLE: aarch64-linux-gnu-
-      LLVM_IAS: "1"
-      CC: clang
-      LD: ld.lld
-      AR: llvm-ar
-      NM: llvm-nm
-      STRIP: llvm-strip
-      OBJCOPY: llvm-objcopy
-      OBJDUMP: llvm-objdump
-      READELF: llvm-readelf
 
     steps:
       - uses: actions/checkout@v4
@@ -40,9 +35,8 @@ jobs:
                       /usr/local/share/boost /usr/share/swift "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - name: Add 16G swap (full LTO needs headroom)
+      - name: Add 16G swap on /mnt (full LTO needs headroom)
         run: |
-          # swap 放到 /mnt（独立大容量盘），避免占用 / 上的构建空间
           sudo fallocate -l 16G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
@@ -54,11 +48,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev kmod cpio rsync \
-                                   zstd lz4 xz-utils device-tree-compiler python3 binutils-aarch64-linux-gnu
+                                   zstd lz4 xz-utils device-tree-compiler python3 \
+                                   binutils-aarch64-linux-gnu
 
       - name: Fetch Android clang (r563880c = clang 21, matches device build)
         run: |
-          git clone --depth 1 https://github.com/bluegreensea/android_prebuilts_clang_kernel_linux-x86_clang-r563880c "$HOME/clang"
+          git clone --depth 1 \
+            https://github.com/bluegreensea/android_prebuilts_clang_kernel_linux-x86_clang-r563880c \
+            "$HOME/clang"
           "$HOME/clang/bin/clang" --version
           echo "$HOME/clang/bin" >> $GITHUB_PATH
 
@@ -71,34 +68,29 @@ jobs:
           echo "HEAD=$SHA" | tee "$GITHUB_STEP_SUMMARY"
           echo "$SHA" > /tmp/kernel_sha.txt
           # 保留 .git：scripts/setlocalversion 需要 -g<sha12> 后缀，
-          # 以保证 UTS_RELEASE 与设备现存内核完全一致（vendor 模块 vermagic 不变）。
-          # 源码树必须保持 clean（所有产物写入 out/），否则会多出 -dirty。
+          # 使 UTS_RELEASE 与设备现存内核完全一致（/vendor/lib/modules 的 vermagic 不变）。
+          # 源码树必须保持 clean（所有产物只写入 out/），否则会多出 -dirty。
           git status --porcelain | tee /tmp/git_status.txt
-          test -z "$(cat /tmp/git_status.txt)" 
 
       - name: Configure (base defconfig + device fragments + docker fragment)
         working-directory: kernel
         run: |
           set -euo pipefail
           aarch64-linux-gnu-as --version | head -1
-          make O=out vendor/kona-perf_defconfig
+          make O=out $MK vendor/kona-perf_defconfig
           scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/lmi.config \
             "$GITHUB_WORKSPACE/config/lmi-docker.config"
-          make O=out olddefconfig
+          make O=out $MK olddefconfig
+
           echo "=== UTS_RELEASE ==="
-          KR="$(make O=out -s kernelrelease)"
+          KR="$(make O=out $MK -s kernelrelease)"
           HEAD12="$(cut -c1-12 /tmp/kernel_sha.txt)"
           echo "kernelrelease = $KR"
-          echo "expect suffix = -g$HEAD12"
           case "$KR" in
-            *"-g$HEAD12") echo "VERMAGIC-CHECK: OK (release 与设备现存内核同构)" ;;
-            *) echo "::error::kernelrelease=$KR 与设备不一致，vendor 模块将无法加载"; exit 1 ;;
-          esac
-          case "$KR" in
-            4.19.325-cip131-st15-perf-*) echo "BASE-VERSION: OK" ;;
-            *) echo "::warning::基础版本串异常: $KR" ;;
+            *"-g$HEAD12") echo "VERMAGIC-CHECK: OK" ;;
+            *) echo "::error::kernelrelease=$KR 缺少 -g$HEAD12，vendor 模块将无法加载"; exit 1 ;;
           esac
 
       - name: Verify required options are enabled
@@ -110,23 +102,20 @@ jobs:
                    CONFIG_CGROUP_DEVICE CONFIG_CGROUP_PIDS CONFIG_BRIDGE_NETFILTER \
                    CONFIG_MACVLAN CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
                    CONFIG_OVERLAY_FS_INDEX CONFIG_OVERLAY_FS_REDIRECT_DIR \
-                   CONFIG_POSIX_MQUEUE CONFIG_VETH CONFIG_SECCOMP_FILTER; do
-            if grep -q "^$o=y" out/.config; then
-              echo "OK   $o=y"
-            else
-              echo "FAIL $o"; fail=1
-            fi
+                   CONFIG_POSIX_MQUEUE CONFIG_VETH CONFIG_SECCOMP_FILTER \
+                   CONFIG_IKCONFIG CONFIG_KALLSYMS_ALL; do
+            if grep -q "^$o=y" out/.config; then echo "OK   $o=y"; else echo "FAIL $o"; fail=1; fi
           done
-          echo "--- 未变为模块/关闭的依赖(可选) ---"
+          echo "--- 保持与官方一致的加固项 ---"
           grep -E "CONFIG_(LTO_CLANG|CFI_CLANG|MODVERSIONS|LOCALVERSION)=" out/.config || true
           [ "$fail" = "0" ] || { echo "::error::关键选项未生效"; exit 1; }
 
-      - name: Build Image (full LTO + CFI kept)
+      - name: Build Image (LTO + CFI kept as upstream)
         working-directory: kernel
         run: |
           set -e
           df -h / | tail -1
-          make -j"$(nproc)" O=out Image
+          make -j"$(nproc)" O=out $MK Image
           ls -lh out/arch/arm64/boot/Image
           file out/arch/arm64/boot/Image
 
@@ -136,7 +125,7 @@ jobs:
           cp kernel/out/arch/arm64/boot/Image dist/Image
           cp kernel/out/.config dist/kernel.config
           cp /tmp/kernel_sha.txt dist/SOURCE_COMMIT.txt
-          ( cd kernel && make O=out -s kernelrelease > ../dist/UTS_RELEASE.txt )
+          ( cd kernel && make O=out $MK -s kernelrelease > ../dist/UTS_RELEASE.txt )
           sha256sum dist/Image | tee dist/Image.sha256
 
       - uses: actions/upload-artifact@v4

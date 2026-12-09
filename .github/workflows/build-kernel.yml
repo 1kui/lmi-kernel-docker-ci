@@ -15,6 +15,19 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CLANG_TRIPLE: aarch64-linux-gnu-
+      LLVM_IAS: "1"
+      CC: clang
+      LD: ld.lld
+      AR: llvm-ar
+      NM: llvm-nm
+      STRIP: llvm-strip
+      OBJCOPY: llvm-objcopy
+      OBJDUMP: llvm-objdump
+      READELF: llvm-readelf
 
     steps:
       - uses: actions/checkout@v4
@@ -29,17 +42,19 @@ jobs:
 
       - name: Add 16G swap (full LTO needs headroom)
         run: |
-          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # swap 放到 /mnt（独立大容量盘），避免占用 / 上的构建空间
+          sudo fallocate -l 16G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
           free -g
+          df -h / /mnt
 
       - name: Install host build deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev kmod cpio rsync \
-                                   zstd lz4 xz-utils device-tree-compiler python3
+                                   zstd lz4 xz-utils device-tree-compiler python3 binutils-aarch64-linux-gnu
 
       - name: Fetch Android clang (r563880c = clang 21, matches device build)
         run: |
@@ -63,14 +78,15 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
-          make O=out ARCH=arm64 vendor/kona-perf_defconfig
+          aarch64-linux-gnu-as --version | head -1
+          make O=out vendor/kona-perf_defconfig
           scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/lmi.config \
             "$GITHUB_WORKSPACE/config/lmi-docker.config"
-          make O=out ARCH=arm64 olddefconfig
+          make O=out olddefconfig
           echo "=== UTS_RELEASE ==="
-          make O=out ARCH=arm64 -s kernelrelease
+          make O=out -s kernelrelease
 
       - name: Verify required options are enabled
         working-directory: kernel
@@ -96,11 +112,8 @@ jobs:
         working-directory: kernel
         run: |
           set -e
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm STRIP=llvm-strip \
-            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            LLVM_IAS=1 Image
+          df -h / | tail -1
+          make -j"$(nproc)" O=out Image
           ls -lh out/arch/arm64/boot/Image
           file out/arch/arm64/boot/Image
 
@@ -110,7 +123,7 @@ jobs:
           cp kernel/out/arch/arm64/boot/Image dist/Image
           cp kernel/out/.config dist/kernel.config
           cp /tmp/kernel_sha.txt dist/SOURCE_COMMIT.txt
-          ( cd kernel && PATH="$HOME/clang/bin:$PATH" make O=out ARCH=arm64 -s kernelrelease > ../dist/UTS_RELEASE.txt )
+          ( cd kernel && make O=out -s kernelrelease > ../dist/UTS_RELEASE.txt )
           sha256sum dist/Image | tee dist/Image.sha256
 
       - uses: actions/upload-artifact@v4

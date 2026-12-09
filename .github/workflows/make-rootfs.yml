@@ -32,7 +32,7 @@ jobs:
           docker rm "$CID" >/dev/null
           ls -lh rootfs.tar.xz
           sha256sum rootfs.tar.xz | tee rootfs.tar.xz.sha256
-          tar -tJf rootfs.tar.xz | head -20
+          echo 'entries:' $(tar -tJf rootfs.tar.xz | wc -l)
       - uses: actions/upload-artifact@v4
         with:
           name: rootfs
